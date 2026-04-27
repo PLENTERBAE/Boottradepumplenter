@@ -1,305 +1,266 @@
-import os
-import asyncio
-import json
-import time
-import requests
-import websocket
-import threading
+import os, time, json, requests, asyncio, threading, websocket
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-# ======================= KONFIGURASI KHUSUS 0.03 SOL =======================
-TELE_TOKEN = os.environ['TELE_TOKEN']
-PRIVATE_KEY = os.environ['SOLANA_PRIVATE_KEY']
+# ======================= KONFIGURASI UTAMA =======================
+TELE_TOKEN = "8736375550:AAG1aggvawlUcOxyWaZVb2eDs7eSyEXLsW0"
+PRIVATE_KEY = "5KUyHXMKCRqBZ9WXL47qBqMmLGPgidgDLk9xW5daMGdtU1gtc8zG7ajvjegAXbaSi6CXw1S4GW2NvWfiZibKntVn"
 
-PUMPFUN_WS_URL = "wss://api.nolimitnodes.com/pump-fun?api_key=YOUR_NOLIMIT_API_KEY"  # <-- GANTI DENGAN API KEY KAMU
-DEXSCREENER_API = "https://api.dexscreener.com/latest/dex"
+# ======================= STRATEGI MODAL KECIL =======================
+MIN_DEV_BUY_SOL = 3              # Developer harus beli minimal 3 SOL
+MAX_BUY_SOL = 0.005              # Jatah beli per koin (0.005 SOL)
+TAKE_PROFIT_PERCENT = 30         # Jual kalau naik 30%
+STOP_LOSS_PERCENT = 15           # Jual kalau turun 15%
+MAX_ACTIVE_TRADES = 2            # Maksimal pegang 2 koin sekaligus
+DARURAT_SELL_MINUTES = 10        # Jual paksa kalau harga tidak muncul setelah 10 menit
+SLIPPAGE_BUY = 20                # Toleransi selisih harga saat beli
+SLIPPAGE_SELL = 20               # Toleransi selisih harga saat jual
+PRIORITY_FEE = 0.005             # Tip prioritas agar transaksi cepat
+LAPORAN_INTERVAL = 10            # Kirim laporan ringkasan setiap 10 siklus (5 menit)
 
-# Modal & Batas Transaksi
-MAX_BUY_SOL = 0.005        # HANYA 0.005 SOL per beli
-MIN_BALANCE_SOL = 0.015    # Stop total jika saldo <= 0.015 SOL
-TAKE_PROFIT_PERCENT = 30
-STOP_LOSS_PERCENT = 15
-MAX_ACTIVE_TRADES = 3      # Pegang maksimal 3 koin
-
-# Filter Keamanan Ekstra Ketat
-MIN_LIQUIDITY_USD = 50000
-MIN_VOLUME_USD = 10000
-MAX_TOKEN_AGE_HOURS = 2
-
-# Global State
 active_trades = {}
 user_chat_id = None
 auto_trade_enabled = True
+application = None
+scan_count = 0                   # Penghitung siklus untuk laporan berkala
 
-print(f"🐹 Bot Mini Modal 0.03 SOL siap!")
+DEXSCREENER_API = "https://api.dexscreener.com/latest/dex"
+PUMPFUN_TRADE_API = "https://pumpapi.fun/api/trade"
+PUMPPORTAL_WS_URL = "wss://pumpportal.fun/api/data"
 
-# ======================= ANALISIS TOKEN =======================
-def fetch_token_data(token_address: str):
-    try:
-        resp = requests.get(f"{DEXSCREENER_API}/tokens/{token_address}", timeout=10)
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        pairs = data.get('pairs', [])
-        if not pairs:
-            return None
-        pair = pairs[0]
+print("🦅 AXIOM SNIPER FINAL - Modal Kecil 0.03 SOL")
 
-        liquidity = float(pair.get('liquidity', {}).get('usd', 0))
-        volume_24h = float(pair.get('volume', {}).get('h24', 0))
-        market_cap = float(pair.get('marketCap', 0))
-        pair_created_at = int(pair.get('pairCreatedAt', 0)) / 1000
-        token_age_hours = (time.time() - pair_created_at) / 3600 if pair_created_at else 999
-
-        # Filter ketat
-        if liquidity < MIN_LIQUIDITY_USD:
-            print(f"❌ Likuiditas rendah (${liquidity:.2f})")
-            return None
-        if volume_24h < MIN_VOLUME_USD:
-            print(f"❌ Volume 24j rendah (${volume_24h:.2f})")
-            return None
-        if token_age_hours > MAX_TOKEN_AGE_HOURS:
-            print(f"❌ Token terlalu lama ({token_age_hours:.1f} jam)")
-            return None
-
-        return {
-            'name': pair.get('baseToken', {}).get('name', 'Unknown'),
-            'symbol': pair.get('baseToken', {}).get('symbol', 'Unknown'),
-            'liquidity': liquidity,
-            'volume_24h': volume_24h,
-            'market_cap': market_cap,
-            'price': float(pair.get('priceUsd', 0)),
-            'token_age_hours': token_age_hours
-        }
-    except Exception as e:
-        print(f"Error fetch: {e}")
-        return None
-
-# ======================= EKSEKUSI TRADE =======================
-def buy_token(token_mint: str, amount_sol: float):
-    try:
-        print(f"🛒 Beli {token_mint} senilai {amount_sol} SOL...")
-        payload = {
-            "action": "buy",
-            "mint": token_mint,
-            "amount": amount_sol,
-            "denominatedInSol": "true",
-            "slippage": 10,
-            "priorityFee": 0.002,
-            "pool": "pump"
-        }
-        resp = requests.post("https://pumpapi.fun/api/trade", json=payload,
-                             headers={"Content-Type": "application/json"}, timeout=15)
-        if resp.ok:
-            data = resp.json()
-            print(f"✅ Sukses beli!")
-            active_trades[token_mint] = {
-                'buy_price_sol': amount_sol,
-                'buy_time': time.time(),
-                'name': 'Unknown'
-            }
-            return data
-        else:
-            print(f"❌ Gagal beli: {resp.status_code} - {resp.text}")
-            return None
-    except Exception as e:
-        print(f"Error buy: {e}")
-        return None
-
-def sell_token(token_mint: str, percentage: float = 100):
-    try:
-        print(f"💰 Jual {percentage}% {token_mint}...")
-        payload = {
-            "action": "sell",
-            "mint": token_mint,
-            "amount": percentage,
-            "denominatedInSol": "false",
-            "slippage": 15,
-            "priorityFee": 0.003,
-            "pool": "pump"
-        }
-        resp = requests.post("https://pumpapi.fun/api/trade", json=payload,
-                             headers={"Content-Type": "application/json"}, timeout=15)
-        if resp.ok:
-            data = resp.json()
-            print(f"✅ Sukses jual!")
-            if token_mint in active_trades:
-                del active_trades[token_mint]
-            return data
-        else:
-            print(f"❌ Gagal jual: {resp.status_code} - {resp.text}")
-            return None
-    except Exception as e:
-        print(f"Error sell: {e}")
-        return None
-
-# ======================= MONITOR HARGA & AUTO-JUAL =======================
-async def price_monitor_job(context: ContextTypes.DEFAULT_TYPE):
-    global active_trades, auto_trade_enabled
-    # Cek saldo, berhenti total jika di bawah batas aman
-    try:
-        balance_resp = requests.post("https://api.mainnet-beta.solana.com",
-            json={"jsonrpc":"2.0","id":1,"method":"getBalance","params":[str(wallet.pubkey())]})
-        if balance_resp.ok:
-            lamports = balance_resp.json().get('result', {}).get('value', 0)
-            sol_balance = lamports / 1_000_000_000
-            if sol_balance <= MIN_BALANCE_SOL:
-                auto_trade_enabled = False
-                if user_chat_id:
-                    await context.bot.send_message(chat_id=user_chat_id,
-                        text=f"🛑 MODAL MINIMUM TERCAPAI ({sol_balance:.3f} SOL). AUTO-TRADE DIMATIKAN.")
-                return
-    except:
-        pass
-
-    if not active_trades:
-        return
-
-    for token_mint in list(active_trades.keys()):
-        try:
-            trade = active_trades[token_mint]
-            resp = requests.get(f"{DEXSCREENER_API}/tokens/{token_mint}", timeout=5)
-            if resp.status_code == 200:
-                data = resp.json()
-                pairs = data.get('pairs', [])
-                if pairs:
-                    current_price_usd = float(pairs[0].get('priceUsd', 0))
-                    if current_price_usd <= 0:
-                        continue
-                    buy_price_usd_est = trade['buy_price_sol'] * 150
-                    if buy_price_usd_est <= 0:
-                        continue
-                    price_change = ((current_price_usd - buy_price_usd_est) / buy_price_usd_est) * 100
-
-                    if price_change >= TAKE_PROFIT_PERCENT:
-                        print(f"🎯 Take Profit {price_change:.1f}% untuk {token_mint}")
-                        sell_token(token_mint)
-                        if user_chat_id:
-                            await context.bot.send_message(chat_id=user_chat_id,
-                                text=f"🎯 TAKE PROFIT {price_change:.1f}%\nToken: {trade['name']}\nSaldo +{0.005*(price_change/100):.3f} SOL")
-                    elif price_change <= -STOP_LOSS_PERCENT:
-                        print(f"🛑 Stop Loss {price_change:.1f}% untuk {token_mint}")
-                        sell_token(token_mint)
-                        if user_chat_id:
-                            await context.bot.send_message(chat_id=user_chat_id,
-                                text=f"🛑 STOP LOSS {price_change:.1f}%\nToken: {trade['name']}")
-        except Exception as e:
-            print(f"Error monitoring {token_mint}: {e}")
-
-# ======================= WEBSOCKET PUMP.FUN =======================
+# ======================= TELINGA SUPER (WEBSOCKET PUMPPORTAL) =======================
 def on_message(ws, message):
-    global auto_trade_enabled, user_chat_id
+    global auto_trade_enabled, active_trades, user_chat_id, application
     try:
         data = json.loads(message)
-        if data.get("method") == "createEventNotification":
-            coin = data["result"]
-            mint = coin["mint"]
-            name = coin.get("name", "Unknown")
-            symbol = coin.get("symbol", "???")
+        if "txType" not in data or data["txType"] != "create":
+            return
 
-            print(f"\n🚀 Token Baru: {name} (${symbol}) | {mint}")
+        token_address = data.get("mint")
+        if not token_address:
+            return
 
-            if auto_trade_enabled and len(active_trades) < MAX_ACTIVE_TRADES:
-                time.sleep(5)
-                token_data = fetch_token_data(mint)
-                if token_data:
-                    print(f"✅ Lolos filter: Likuiditas ${token_data['liquidity']:.2f}")
-                    buy_result = buy_token(mint, MAX_BUY_SOL)
-                    if buy_result and user_chat_id:
-                        asyncio.run(send_telegram_notif(user_chat_id,
-                            f"🤖 AUTO-BUY\n{name} (${symbol})\nLikuiditas: ${token_data['liquidity']:.2f}\nVolume 24j: ${token_data['volume_24h']:.2f}\nMint: {mint}"))
-                else:
-                    print(f"❌ Token tidak memenuhi filter")
+        name = data.get("name", "Unknown")
+        symbol = data.get("symbol", "??")
+        initial_buy_sol = float(data.get("initialBuy", 0))
+
+        # Filter: developer harus serius
+        if initial_buy_sol < MIN_DEV_BUY_SOL:
+            return
+
+        if token_address in active_trades:
+            return
+
+        # Notifikasi koin baru
+        if user_chat_id and application:
+            asyncio.run(application.bot.send_message(
+                chat_id=user_chat_id,
+                text=f"⚡ **Koin Baru Terdeteksi!**\n{name} (${symbol})\nDeveloper Beli: {initial_buy_sol:.2f} SOL\n`{token_address}`",
+                parse_mode="Markdown"
+            ))
+
+        if not auto_trade_enabled:
+            if user_chat_id and application:
+                asyncio.run(application.bot.send_message(
+                    chat_id=user_chat_id,
+                    text="⏸️ Auto-trade OFF, tidak membeli."
+                ))
+            return
+
+        if len(active_trades) >= MAX_ACTIVE_TRADES:
+            if user_chat_id and application:
+                asyncio.run(application.bot.send_message(
+                    chat_id=user_chat_id,
+                    text=f"📦 Posisi penuh ({MAX_ACTIVE_TRADES}/{MAX_ACTIVE_TRADES}), tidak membeli."
+                ))
+            return
+
+        # EKSEKUSI BELI
+        if user_chat_id and application:
+            asyncio.run(application.bot.send_message(
+                chat_id=user_chat_id,
+                text=f"🛒 Membeli {name}...",
+                parse_mode="Markdown"
+            ))
+
+        buy_result = buy_token(token_address, MAX_BUY_SOL)
+        if buy_result:
+            active_trades[token_address] = {
+                'buy_price_sol': MAX_BUY_SOL,
+                'buy_time': time.time(),
+                'name': name,
+                'symbol': symbol
+            }
+            if user_chat_id and application:
+                asyncio.run(application.bot.send_message(
+                    chat_id=user_chat_id,
+                    text=f"✅ **AUTO-BUY BERHASIL**\n{name} (${symbol})\nJumlah: {MAX_BUY_SOL} SOL\n`{token_address}`",
+                    parse_mode="Markdown"
+                ))
+        else:
+            if user_chat_id and application:
+                asyncio.run(application.bot.send_message(
+                    chat_id=user_chat_id,
+                    text=f"❌ Gagal membeli {name}. Cek saldo SOL."
+                ))
+
     except Exception as e:
-        print(f"Error WS: {e}")
+        print(f"WebSocket error: {e}")
 
 def on_error(ws, error):
     print(f"❌ WS Error: {error}")
 
-def on_close(ws, close_status_code, close_msg):
-    print("🔌 WebSocket putus... reconnect 10 detik")
-    time.sleep(10)
+def on_close(ws, status, msg):
+    print("🔁 WS putus, reconnect 3 detik...")
+    time.sleep(3)
     start_websocket()
 
 def on_open(ws):
-    print("🔗 Terhubung ke Pump.fun WS!")
-    ws.send(json.dumps({
-        "method": "pumpFunCreateEventSubscribe",
-        "params": {"eventType": "coin", "referenceId": "mini-bot"}
-    }))
+    print("🔗 Terhubung ke PumpPortal!")
+    ws.send(json.dumps({"method": "subscribeNewToken"}))
+    print("   📡 Mendengarkan token baru...")
 
 def start_websocket():
-    ws = websocket.WebSocketApp(PUMPFUN_WS_URL,
-                                on_message=on_message,
-                                on_error=on_error,
-                                on_close=on_close,
-                                on_open=on_open)
-    wst = threading.Thread(target=ws.run_forever)
-    wst.daemon = True
-    wst.start()
+    ws = websocket.WebSocketApp(PUMPPORTAL_WS_URL, on_message=on_message,
+                                on_error=on_error, on_close=on_close, on_open=on_open)
+    t = threading.Thread(target=ws.run_forever, daemon=True)
+    t.start()
 
-# ======================= NOTIFIKASI TELEGRAM =======================
-async def send_telegram_notif(chat_id, text):
-    from telegram import Bot
-    bot = Bot(token=TELE_TOKEN)
-    await bot.send_message(chat_id=chat_id, text=text)
+# ======================= EKSEKUSI TRADE =======================
+def buy_token(mint, sol_amount):
+    payload = {
+        "action": "buy", "mint": mint, "amount": sol_amount,
+        "denominatedInSol": "true", "slippage": SLIPPAGE_BUY,
+        "priorityFee": PRIORITY_FEE, "pool": "pump"
+    }
+    try:
+        resp = requests.post(PUMPFUN_TRADE_API, json=payload, timeout=20)
+        if resp.ok: return resp.json()
+    except: pass
+    return None
+
+def sell_token(mint, pct=100):
+    payload = {
+        "action": "sell", "mint": mint, "amount": pct,
+        "denominatedInSol": "false", "slippage": SLIPPAGE_SELL,
+        "priorityFee": PRIORITY_FEE, "pool": "pump"
+    }
+    try:
+        resp = requests.post(PUMPFUN_TRADE_API, json=payload, timeout=20)
+        if resp.ok:
+            if mint in active_trades: del active_trades[mint]
+            return resp.json()
+    except: pass
+    return None
+
+# ======================= MONITOR POSISI (TP/SL + DARURAT) =======================
+async def monitor_positions(context):
+    global active_trades, user_chat_id
+    for mint in list(active_trades.keys()):
+        trade = active_trades[mint]
+        age_seconds = time.time() - trade['buy_time']
+        try:
+            resp = requests.get(f"{DEXSCREENER_API}/tokens/{mint}", timeout=10)
+            if resp.status_code != 200 or not resp.json().get('pairs'):
+                # HARGA TIDAK TERSEDIA → cek darurat
+                if age_seconds > DARURAT_SELL_MINUTES * 60:
+                    sell_token(mint)
+                    if user_chat_id:
+                        await context.bot.send_message(
+                            chat_id=user_chat_id,
+                            text=f"⏰ **AUTO-SELL DARURAT**\nToken: {trade['name']}\nAlasan: Harga tidak muncul setelah {DARURAT_SELL_MINUTES} menit."
+                        )
+                continue
+
+            pairs = resp.json().get('pairs', [])
+            if not pairs: continue
+            price = float(pairs[0].get('priceUsd', 0))
+            if price <= 0: continue
+
+            buy_price_est = trade['buy_price_sol'] * 150
+            change = ((price - buy_price_est) / buy_price_est) * 100
+
+            if change >= TAKE_PROFIT_PERCENT:
+                sell_token(mint)
+                if user_chat_id:
+                    await context.bot.send_message(chat_id=user_chat_id,
+                        text=f"🎯 **TAKE PROFIT** {change:.1f}%\nToken: {trade['name']}\nKeuntungan: +{MAX_BUY_SOL * (TAKE_PROFIT_PERCENT/100):.4f} SOL")
+            elif change <= -STOP_LOSS_PERCENT:
+                sell_token(mint)
+                if user_chat_id:
+                    await context.bot.send_message(chat_id=user_chat_id,
+                        text=f"🛑 **STOP LOSS** {change:.1f}%\nToken: {trade['name']}")
+        except: pass
+
+# ======================= LAPORAN BERKALA =======================
+async def laporan_berkala(context):
+    global active_trades, user_chat_id, scan_count, auto_trade_enabled
+    scan_count += 1
+    if scan_count % LAPORAN_INTERVAL == 0 and user_chat_id:
+        posisi = len(active_trades)
+        status_text = f"📊 **Laporan Berkala**\nAuto-Trade: {'✅ ON' if auto_trade_enabled else '❌ OFF'}\nPosisi Aktif: {posisi}/{MAX_ACTIVE_TRADES}\n"
+        if active_trades:
+            for m, t in active_trades.items():
+                umur = int((time.time() - t['buy_time']) / 60)
+                status_text += f"• {t['name']}: {umur} menit\n"
+        else:
+            status_text += "Belum ada posisi.\n"
+        status_text += f"Target: +{TAKE_PROFIT_PERCENT}% / SL: -{STOP_LOSS_PERCENT}%"
+        await context.bot.send_message(chat_id=user_chat_id, text=status_text, parse_mode="Markdown")
 
 # ======================= HANDLER TELEGRAM =======================
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def start(update, context):
     global user_chat_id
     user_chat_id = update.message.chat_id
     await update.message.reply_text(
-        "🐹 **PumpFun Mini Bot - Modal 0.03 SOL**\n\n"
-        "Auto-trade AKTIF dengan pengaman ketat.\n"
-        "Maks beli: 0.005 SOL per koin.\n\n"
-        "/status - Cek kondisi bot\n"
-        "/positions - Lihat posisi aktif\n"
+        "🦅 **AXIOM SNIPER FINAL**\n\n"
+        "Mendeteksi koin baru langsung dari Pump.fun.\n"
+        f"Filter: Developer beli ≥ {MIN_DEV_BUY_SOL} SOL\n"
+        f"Beli: {MAX_BUY_SOL} SOL per koin\n"
+        f"TP: +{TAKE_PROFIT_PERCENT}% | SL: -{STOP_LOSS_PERCENT}%\n\n"
+        "/status - Cek status\n"
+        "/positions - Posisi aktif\n"
         "/autotrade off - Matikan auto-trade",
         parse_mode="Markdown"
     )
 
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global auto_trade_enabled, user_chat_id
-    user_chat_id = update.message.chat_id
-    status_text = f"Auto-Trade: {'✅ ON' if auto_trade_enabled else '❌ OFF'}\n"
-    status_text += f"Posisi Aktif: {len(active_trades)}/{MAX_ACTIVE_TRADES}\n"
-    status_text += f"Target Cuan: {TAKE_PROFIT_PERCENT}% | Rugi Max: {STOP_LOSS_PERCENT}%\n"
-    status_text += f"Proteksi Modal: Berhenti jika saldo <= {MIN_BALANCE_SOL} SOL"
-    await update.message.reply_text(status_text)
+async def status(update, context):
+    posisi = len(active_trades)
+    modal_terpakai = posisi * (MAX_BUY_SOL + PRIORITY_FEE)
+    text = f"Auto-Trade: {'✅ ON' if auto_trade_enabled else '❌ OFF'}\n"
+    text += f"Posisi: {posisi}/{MAX_ACTIVE_TRADES}\n"
+    text += f"Modal Terpakai: {modal_terpakai:.3f} SOL\n"
+    text += f"TP: +{TAKE_PROFIT_PERCENT}% | SL: -{STOP_LOSS_PERCENT}%\n"
+    text += f"Darurat Sell: {DARURAT_SELL_MINUTES} menit\n"
+    text += f"Filter Dev Buy: ≥ {MIN_DEV_BUY_SOL} SOL"
+    await update.message.reply_text(text)
 
-async def positions(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def positions(update, context):
     if not active_trades:
-        await update.message.reply_text("Tidak ada posisi aktif.")
+        await update.message.reply_text("📭 Tidak ada posisi aktif.")
         return
-    text = "📊 **Posisi Mini:**\n"
-    for mint, trade in active_trades.items():
-        text += f"• {trade['name']}\n  Mint: {mint[:10]}...\n  Beli: {trade['buy_price_sol']} SOL\n\n"
-    await update.message.reply_text(text, parse_mode="Markdown")
+    msg = "📊 **Posisi Aktif:**\n"
+    for m, t in active_trades.items():
+        umur = int((time.time() - t['buy_time']) / 60)
+        msg += f"• {t['name']} (${t.get('symbol', '?'))}\n  Umur: {umur} menit\n  Beli: {t['buy_price_sol']} SOL\n  `{m}`\n\n"
+    await update.message.reply_text(msg, parse_mode="Markdown")
 
-async def toggle_autotrade(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def toggle_autotrade(update, context):
     global auto_trade_enabled
     if context.args and context.args[0].lower() == 'off':
         auto_trade_enabled = False
-        await update.message.reply_text("❌ Auto-trade dimatikan.")
+        await update.message.reply_text("❌ Auto-trade DIMATIKAN.")
     else:
         auto_trade_enabled = True
-        await update.message.reply_text("✅ Auto-trade diaktifkan.")
+        await update.message.reply_text("✅ Auto-trade DIAKTIFKAN.")
 
 # ======================= MAIN =======================
 def main():
-    if not TELE_TOKEN or not PRIVATE_KEY:
-        raise ValueError("Set TELE_TOKEN dan SOLANA_PRIVATE_KEY dulu.")
-
-    # Wallet
-    global wallet
-    from solders.keypair import Keypair
-    wallet = Keypair.from_base58_string(PRIVATE_KEY)
-
-    print("🚀 Mulai WebSocket Pump.fun...")
-    start_websocket()
-
+    global application
     application = Application.builder().token(TELE_TOKEN).build()
+
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("status", status))
     application.add_handler(CommandHandler("positions", positions))
@@ -307,9 +268,13 @@ def main():
 
     job_queue = application.job_queue
     if job_queue:
-        job_queue.run_repeating(price_monitor_job, interval=30, first=10)
+        job_queue.run_repeating(monitor_positions, interval=30, first=15)
+        job_queue.run_repeating(laporan_berkala, interval=30, first=30)
 
-    print("🤖 Bot Telegram berjalan...")
+    print("🚀 Menyalakan PumpPortal WebSocket...")
+    start_websocket()
+
+    print("🤖 AXIOM SNIPER FINAL SIAP!")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
